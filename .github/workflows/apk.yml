@@ -1,0 +1,111 @@
+name: Build Android APK
+
+# The APK is built here, in the public repo, so it costs nothing: public repos get
+# free Actions minutes. No Android Studio, no Mac, no paid service.
+#
+# It wraps an apk-www*.zip bundle: the site built with its base at the server root
+# (BASE=/) plus the router shim, because Capacitor serves the bundle from
+# https://localhost/ with no directory index. site.zip is the web build and must not
+# be used here: its absolute /maid-me-a-favor-site/ base does not resolve inside the app.
+on:
+  push:
+    paths:
+      - 'apk-www*.zip'
+      - '.github/workflows/apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Use the Android SDK that ships with the runner
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "using $SDK"
+          ls "$SDK" 2>/dev/null | head -5
+          ls "$SDK/platforms" 2>/dev/null | tail -3
+
+      - name: Pick the app bundle and check it
+        run: |
+          set -e
+          # GitHub's upload page keeps adding numbered copies, so take the newest zip
+          # whose index.html is actually built for the app (base "/" + router shim).
+          # glob, not $(ls): the copies have a space in the name ("apk-www (3).zip")
+          ZIP=""
+          for f in apk-www*.zip; do
+            [ -e "$f" ] || continue
+            if unzip -p "$f" index.html 2>/dev/null | grep -q '<base href="/">'; then ZIP="$f"; fi
+          done
+          test -n "$ZIP" || { echo "no APK bundle found: build one with APK=1 python3 build.py"; exit 1; }
+          echo "APK_BUNDLE=$ZIP" >> "$GITHUB_ENV"
+          echo "using $ZIP"
+          rm -rf /tmp/peek && mkdir -p /tmp/peek
+          unzip -q "$ZIP" -d /tmp/peek
+          test -f /tmp/peek/index.html
+          test -f /tmp/peek/assets/app.css
+          test -f /tmp/peek/assets/apk-router.js
+          test -f /tmp/peek/home/index.html
+          grep -q 'apk-router.js' /tmp/peek/index.html
+          echo "bundle looks right"
+
+      - name: Wrap the built site in a Capacitor shell
+        run: |
+          mkdir -p app/www
+          cd app
+          npm init -y >/dev/null
+          npm i --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          npx cap init "Maid Me a Favor" ca.maidmeafavor.app --web-dir www
+          unzip -q "../$APK_BUNDLE" -d www
+          npx cap add android
+          npx cap copy android
+          test -f android/app/src/main/assets/public/index.html
+          grep -q 'apk-router.js' android/app/src/main/assets/public/index.html
+          grep -q '<base href="/">' android/app/src/main/assets/public/index.html
+
+      - name: Gradle build (debug APK)
+        run: |
+          cd app/android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Keep the APK as a build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: maid-me-a-favor-debug-apk
+          path: app/android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish the APK as a release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          cp app/android/app/build/outputs/apk/debug/app-debug.apk maid-me-a-favor.apk
+          ls -l maid-me-a-favor.apk
+          # create, then upload, then check the public URL actually serves the file:
+          # an earlier version of this step reported success with no asset attached.
+          gh release delete android-latest --yes --cleanup-tag || true
+          gh release create android-latest --title "Android build (debug)" \
+            --notes "Installable debug APK, built from ${GITHUB_SHA}. Tap the .apk below on an Android phone and allow installing from this source."
+          gh release upload android-latest maid-me-a-favor.apk --clobber
+          sleep 5
+          gh release view android-latest --json assets --jq '.assets[].name'
+          CODE=$(curl -sIL -o /dev/null -w '%{http_code}' \
+            "https://github.com/BassamMostafa1/maid-me-a-favor-site/releases/download/android-latest/maid-me-a-favor.apk")
+          echo "download status: $CODE"
+          test "$CODE" = "200"
